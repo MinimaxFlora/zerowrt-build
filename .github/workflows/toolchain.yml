@@ -1,0 +1,62 @@
+name: toolchain
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: target
+        required: true
+        type: choice
+        options: [x86_64, mediatek_filogic, qualcommax, qualcommbe]
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: build-${{ inputs.target }}
+  cancel-in-progress: false
+
+jobs:
+  toolchain:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 350
+    env:
+      CACHE_IMAGE: ghcr.io/minimaxflora/${{ inputs.target }}:latest
+    steps:
+      - name: Free disk space
+        uses: MinimaxFlora/actions@free-disk
+        with:
+          swap-size-gb: "8"
+
+      - name: Check out this repository
+        uses: actions/checkout@v7
+
+      - name: Set up OpenWrt build environment
+        uses: MinimaxFlora/actions@openwrt-build-setup
+
+      - name: Set up docker data root
+        run: bash scripts/docker-setup.sh "$GITHUB_WORKSPACE/docker-data"
+
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: clone
+        run: bash scripts/prepare.sh
+
+      - name: config
+        env:
+          TARGET: ${{ inputs.target }}
+        run: bash scripts/config.sh "$TARGET"
+
+      - name: Build toolchain
+        run: |
+          cd openwrt
+          umask 022
+          make -j"$(nproc)" tools/compile toolchain/compile ||
+            make -j1 V=s tools/compile toolchain/compile
+
+      - name: Save cache to GHCR
+        run: bash scripts/cache-save.sh openwrt "$CACHE_IMAGE"

@@ -1,0 +1,53 @@
+name: build
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: target
+        required: true
+        type: choice
+        options: [x86_64, mediatek_filogic, qualcommax_ipq60xx, qualcommax_ipq807x, qualcommbe_ipq53xx, qualcommbe_ipq95xx]
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: build-${{ contains(inputs.target, 'qualcommax') && 'qualcommax' || contains(inputs.target, 'qualcommbe') && 'qualcommbe' || inputs.target }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: [self-hosted, Linux, X64]
+    env:
+      CACHE_IMAGE: ghcr.io/minimaxflora/${{ contains(inputs.target, 'qualcommax') && 'qualcommax' || contains(inputs.target, 'qualcommbe') && 'qualcommbe' || inputs.target }}:latest
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v7
+
+      - name: clone
+        run: bash scripts/prepare.sh
+
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Restore toolchain cache
+        run: bash scripts/cache-restore.sh openwrt "$CACHE_IMAGE"
+
+      - name: config
+        env:
+          TARGET: ${{ inputs.target }}
+        run: bash scripts/config.sh "$TARGET"
+
+      - name: build
+        run: |
+          cd openwrt && umask 022 && make -j4 || make -j1 V=s
+
+      - name: artifacts
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: ${{ inputs.target }}
+          path: openwrt/bin/targets/
