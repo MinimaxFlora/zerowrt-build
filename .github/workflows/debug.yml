@@ -1,0 +1,140 @@
+name: debug
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: target
+        required: true
+        type: choice
+        options: [x86_64, mediatek_filogic, qualcommax_ipq60xx, qualcommax_ipq807x, qualcommbe_ipq53xx, qualcommbe_ipq95xx]
+      package:
+        description: "Package name or path, e.g. libpfring, batman-adv, ovpn-dco, package/kernel/linux, package/kernel/cryptodev-linux, package/feeds/routing/batman-adv"
+        required: true
+        type: string
+      mode:
+        description: "Host tools need host-compile"
+        required: true
+        default: compile
+        type: choice
+        options: [compile, host-compile]
+      clean:
+        description: "Clean first so stamps cannot hide the failure"
+        required: true
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  packages: read
+
+concurrency:
+  group: debug-${{ inputs.target }}-${{ inputs.package }}
+  cancel-in-progress: false
+
+jobs:
+  debug:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 350
+    env:
+      CACHE_IMAGE: ghcr.io/minimaxflora/${{ contains(inputs.target, 'qualcommax') && 'qualcommax' || contains(inputs.target, 'qualcommbe') && 'qualcommbe' || inputs.target }}:latest
+    steps:
+      - name: Check out this repository
+        uses: actions/checkout@v7
+
+      - name: Set up OpenWrt build environment
+        uses: MinimaxFlora/actions@openwrt-build-setup
+
+      - name: Install LLVM
+        uses: MinimaxFlora/actions@install-llvm
+
+      - name: clone
+        run: bash scripts/prepare.sh
+
+      - name: Log in to GHCR
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Restore toolchain cache
+        run: bash scripts/cache-restore.sh openwrt "$CACHE_IMAGE"
+
+      - name: config
+        env:
+          TARGET: ${{ inputs.target }}
+        run: |
+          bash scripts/config.sh "$TARGET"
+          grep -qx "CONFIG_LINUX_7_4=y" openwrt/.config
+
+      - name: Resolve package target
+        env:
+          DEBUG_PACKAGE: ${{ inputs.package }}
+          DEBUG_MODE: ${{ inputs.mode }}
+        run: |
+          target="$(bash scripts/debug-resolve.sh openwrt "$DEBUG_PACKAGE" "$DEBUG_MODE")"
+          echo "DEBUG_TARGET=$target" >> "$GITHUB_ENV"
+          echo "target: $target"
+
+      - name: Build kernel tree
+        if: inputs.mode == 'compile'
+        working-directory: openwrt
+        run: |
+          umask 022
+          set -o pipefail
+          make target/linux/compile -j"$(nproc)" 2>&1 | tee "$GITHUB_WORKSPACE/debug-kernel.log"
+
+      - name: Clean package
+        id: clean
+        if: inputs.clean
+        continue-on-error: true
+        env:
+          DEBUG_MODE: ${{ inputs.mode }}
+        working-directory: openwrt
+        run: |
+          if [ "$DEBUG_MODE" = "host-compile" ]; then
+            make "${DEBUG_TARGET%/host/compile}/host/clean" V=s
+          else
+            make "${DEBUG_TARGET%/compile}/clean" V=s
+          fi
+
+      - name: Compile package verbosely
+        id: compile
+        continue-on-error: true
+        working-directory: openwrt
+        run: |
+          umask 022
+          set -o pipefail
+          make "$DEBUG_TARGET" -j1 V=s 2>&1 | tee "$GITHUB_WORKSPACE/debug.log"
+
+      - name: Report debug outcome
+        if: always()
+        env:
+          TARGET: ${{ inputs.target }}
+          CLEAN_OUTCOME: ${{ steps.clean.outcome }}
+          COMPILE_OUTCOME: ${{ steps.compile.outcome }}
+        run: |
+          {
+            echo "## Debug package outcome"
+            echo
+            echo "- target: \`$TARGET\`"
+            echo "- package: \`$DEBUG_TARGET\`"
+            echo "- clean: $CLEAN_OUTCOME"
+            echo "- compile: $COMPILE_OUTCOME"
+            echo "- full verbose log: debug-log artifact"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "clean: $CLEAN_OUTCOME"
+          echo "compile: $COMPILE_OUTCOME"
+          if [ "$COMPILE_OUTCOME" != "success" ]; then
+            echo "error lines from debug.log:"
+            grep -n -E "error:|Error [0-9]|undefined|implicit declaration" "$GITHUB_WORKSPACE/debug.log" | tail -50 || true
+          fi
+
+      - name: Upload debug log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: debug-log-${{ inputs.target }}
+          path: |
+            debug.log
+            debug-kernel.log
+          if-no-files-found: ignore
+          retention-days: 14
