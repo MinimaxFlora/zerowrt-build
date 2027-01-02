@@ -35,6 +35,9 @@ jobs:
       - name: Set up OpenWrt build environment
         uses: MinimaxFlora/actions@openwrt-build-setup
 
+      - name: Install LLVM
+        uses: MinimaxFlora/actions@install-llvm
+
       - name: Set up docker data root
         run: bash scripts/docker-setup.sh "$GITHUB_WORKSPACE/docker-data"
 
